@@ -1,5 +1,5 @@
 name: setup
-description: Install the pinned toolchain and workspace dependencies, using sticky dependency disks on Blacksmith and optional Turbo output caching on either provider.
+description: Install the pinned toolchain and workspace dependencies with warm Bun and Turbo caches on Graphide CI runners.
 
 inputs:
   provider:
@@ -7,7 +7,7 @@ inputs:
     required: false
     default: ''
   turbo-cache-key:
-    description: Suffix for a Turbo cache mounted at ./.turbo. Empty skips the mount. Jobs that write Turbo entries need distinct suffixes, or last-writer-wins commits evict each other's entries.
+    description: Suffix for a Turbo cache at ./.turbo. Empty skips the cache.
     required: false
     default: ''
   node-version:
@@ -15,17 +15,6 @@ inputs:
     required: false
     default: '24'
 
-# Sticky disk keys are scoped by event name, and fork PRs get their own namespace on
-# top: untrusted fork runs must never share a cache with push runs (whose caches
-# feed production image builds) or with trusted internal-PR runs.
-#
-# GitHub runners install directly: restoring both dependency archives takes longer
-# than a clean Bun install. node_modules on sticky disks keys on the lockfile hash:
-# `bun install --frozen-lockfile` adds what the lockfile needs without
-# pruning what it dropped, so branches on different lockfiles were contaminating
-# each other (a stale @next/swc 16.2.6 outlived the 16.2.11 bump). The bun and
-# Turbo caches are content/hash-addressed, so they stay shared — that is what
-# keeps a fresh node_modules disk cheap to fill.
 runs:
   using: composite
   steps:
@@ -40,44 +29,49 @@ runs:
       with:
         node-version: ${{ inputs.node-version }}
 
-    - name: Mount Bun cache
-      if: inputs.provider == '' || inputs.provider == 'blacksmith'
+    - name: Mount Bun cache (Blacksmith)
+      if: inputs.provider == 'blacksmith'
       uses: ./.github/actions/cache
       with:
         provider: ${{ inputs.provider }}
         key: ${{ github.repository }}-bun-cache-${{ github.event_name }}${{ github.event.pull_request.head.repo.fork && '-fork' || '' }}
         path: ~/.bun/install/cache
 
-    - name: Mount node_modules
-      if: inputs.provider == '' || inputs.provider == 'blacksmith'
+    - name: Mount node_modules (Blacksmith)
+      if: inputs.provider == 'blacksmith'
       uses: ./.github/actions/cache
       with:
         provider: ${{ inputs.provider }}
         key: ${{ github.repository }}-node-modules-${{ github.event_name }}${{ github.event.pull_request.head.repo.fork && '-fork' || '' }}-${{ hashFiles('bun.lock') }}
         path: ./node_modules
 
-    - name: Mount Turbo cache
-      if: inputs.turbo-cache-key != '' && (inputs.provider == '' || inputs.provider == 'blacksmith')
+    - name: Mount Turbo cache (Blacksmith)
+      if: inputs.turbo-cache-key != '' && inputs.provider == 'blacksmith'
       uses: ./.github/actions/cache
       with:
         provider: ${{ inputs.provider }}
         key: ${{ github.repository }}-${{ inputs.turbo-cache-key }}-${{ github.event_name }}${{ github.event.pull_request.head.repo.fork && '-fork' || '' }}
         path: ./.turbo
 
+    - name: Restore and save Bun cache
+      if: inputs.provider != 'blacksmith'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      with:
+        path: ~/.bun/install/cache
+        key: ${{ runner.os }}-${{ runner.arch }}-bun-cache-v1-${{ hashFiles('bun.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-bun-cache-v1-
+
     - name: Restore and save Turbo cache
-      if: inputs.turbo-cache-key != '' && inputs.provider != '' && inputs.provider != 'blacksmith'
+      if: inputs.turbo-cache-key != '' && inputs.provider != 'blacksmith'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
       with:
         key: ${{ github.repository }}-${{ inputs.turbo-cache-key }}-${{ github.event_name }}${{ github.event.pull_request.head.repo.fork && '-fork' || '' }}-${{ github.sha }}
-        restore-keys: ${{ github.repository }}-${{ inputs.turbo-cache-key }}-${{ github.event_name }}${{ github.event.pull_request.head.repo.fork && '-fork' || '' }}-
+        restore-keys: |
+          ${{ github.repository }}-${{ inputs.turbo-cache-key }}-${{ github.event_name }}${{ github.event.pull_request.head.repo.fork && '-fork' || '' }}-
+          ${{ github.repository }}-${{ inputs.turbo-cache-key }}-
         path: ./.turbo
 
-    # Bun retries a failed request itself, but a registry connection that stalls
-    # without failing leaves `bun install` waiting until the job's own timeout
-    # cancels it, the whole budget spent on one hung step. Healthy installs finish
-    # in under two and a half minutes cold, so an attempt past three is stalled:
-    # kill it and retry once, which leaves room inside the shortest caller's
-    # 10-minute job timeout. Any other failure is real and fails at once.
     - name: Install dependencies
       shell: bash
       run: |

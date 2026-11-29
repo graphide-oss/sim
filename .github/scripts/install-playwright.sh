@@ -8,6 +8,10 @@
 # writes `$cache/.updated`, which tells the workflow to save the cache under a new key.
 set -euo pipefail
 
+# Serialize concurrent installs when multiple E2E groups share a single multi-core runner.
+exec 9>"${PLAYWRIGHT_INSTALL_LOCK:-/tmp/playwright-install.lock}"
+flock 9
+
 started=$SECONDS
 
 browsers=()

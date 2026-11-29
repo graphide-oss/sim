@@ -85,7 +85,7 @@ jobs:
     # run, so 8 vCPU was 4x more machine than it ever used.
     runs-on: ${{ (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && matrix.bs_runner || 'ubuntu-latest' }}
     timeout-minutes: 60
-    if: github.event.pull_request.draft != true
+    if: github.repository == 'simstudioai/sim' && github.event.pull_request.draft != true
     permissions:
       security-events: write
       contents: read

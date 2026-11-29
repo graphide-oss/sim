@@ -21,7 +21,7 @@ jobs:
   # Attribute changes before dependency installation or service startup. Unknown inputs run all.
   changes:
     name: changes
-    runs-on: &runner-2vcpu ubuntu-24.04
+    runs-on: &runner-16 ${{ vars.CI_PROVIDER == 'github' && 'ubuntu-24.04' || 'graphide-linux-x64-16' }}
     timeout-minutes: 5
     outputs:
       integration: ${{ steps.classify.outputs.integration }}
@@ -63,135 +63,160 @@ jobs:
           path: ${{ runner.temp }}/ci-plan.json
           retention-days: 7
 
+  # Consolidated real-infrastructure integration tests: runs both schema provisioning paths
+  # (push and migrate) on Graphide CI runners with tmpfs Postgres (fsync=off, full_page_writes=off,
+  # synchronous_commit=on) and 16 isolated DB/Redis shards running in parallel inside each VM,
+  # preserving 100% file-level isolation (fileParallelism=false per shard) and identical test scope.
   integration:
-    # Runs the real-infrastructure test layer: every `*.integration.ts` in packages/db and
-    # apps/sim and apps/realtime, discovered by glob (`vitest run --mode integration`), against the database each
-    # provisioning path produces. A new integration suite needs no workflow change.
-    #
-    # The two paths build different schemas (migrations add triggers, checks and NOT VALID
-    # constraints that `db:push` does not), so each runs the whole suite. Vitest splits each
-    # application's files across eight shards by measured duration (DurationBalancedSequencer in
-    # vitest.shared.ts). Database-package checks run alongside them, so their longest files do
-    # not delay application tests. Each job has its own database.
-    name: integration (${{ matrix.provision }}, ${{ matrix.shard == 'db' && 'db' || format('{0}/8', matrix.shard) }})
+    name: integration (${{ matrix.provision }})
     needs: changes
     if: needs.changes.outputs.integration == 'true'
-    runs-on: ${{ (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
+    runs-on: &runner-32 ${{ vars.CI_PROVIDER == 'github' && 'ubuntu-24.04' || 'graphide-linux-x64-32' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         provision: [push, migrate]
-        shard: [db, 1, 2, 3, 4, 5, 6, 7, 8]
-    services:
-      redis:
-        image: redis:8.2-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      postgres:
-        image: pgvector/pgvector:pg17
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: sim_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d sim_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      # Only push/db runs the PostgreSQL 16 step below; an empty image skips the service elsewhere.
-      postgres-legacy:
-        image: ${{ matrix.provision == 'push' && matrix.shard == 'db' && 'postgres:16-alpine' || '' }}
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: sim_test
-        ports:
-          - 5433:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d sim_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sim_test
       TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sim_test
       TEST_REDIS_URL: redis://127.0.0.1:6379/15
-      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sim_test
       BETTER_AUTH_SECRET: oauth-postgres-ci-secret-at-least-32-characters
       NEXT_PUBLIC_APP_URL: https://test.sim.ai
       ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
 
     steps:
-      # The writable mirror is shared per repository, so only trusted PR jobs use it.
-      # Forks and deployment-gating pushes use a plain checkout, matching cache isolation.
-      - &checkout-mirror
-        name: Checkout code (mirror)
-        if: (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
-        uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
-      - &checkout-plain
-        name: Checkout code
-        if: (vars.CI_PROVIDER != '' && vars.CI_PROVIDER != 'blacksmith') || github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+      - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+
+      - name: Start tmpfs Postgres and Redis containers
+        run: |
+          set -euo pipefail
+          (docker run -d --name sim-pg17 -p 5432:5432 \
+            --tmpfs /var/lib/postgresql/data:rw,size=8g \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sim_test \
+            pgvector/pgvector:pg17 \
+            -c fsync=off -c full_page_writes=off -c synchronous_commit=on \
+            -c max_connections=400 -c shared_buffers=2GB -c checkpoint_timeout=1h \
+            -c log_lock_waits=on -c deadlock_timeout=1000 -c log_min_duration_statement=20000) &
+          p1=$!
+          (docker run -d --name sim-redis -p 6379:6379 \
+            redis:8.2-alpine redis-server --databases 32 --save "" --appendonly no) &
+          p2=$!
+          p3=""
+          if [ "${{ matrix.provision }}" = "push" ]; then
+            (docker run -d --name sim-pg16 -p 5433:5432 \
+              --tmpfs /var/lib/postgresql/data:rw,size=2g \
+              -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sim_test \
+              postgres:16-alpine \
+              -c fsync=off -c full_page_writes=off -c synchronous_commit=on) &
+            p3=$!
+          fi
+          wait "$p1" "$p2" ${p3:+"$p3"}
 
       - name: Setup workspace
         uses: ./.github/actions/setup
         with:
           provider: ${{ vars.CI_PROVIDER }}
 
-      - name: Provision a fresh database through the supported command
+      - name: Provision template database and clone per-shard databases
         working-directory: packages/db
         run: |
-          bun -e 'import postgres from "postgres"; const sql = postgres(process.env.DATABASE_URL); for (const extension of ["vector", "btree_gin", "pg_trgm"]) await sql`CREATE EXTENSION IF NOT EXISTS ${sql(extension)}`; await sql.end()'
-          # A test that hangs on a lock leaves only its timeout behind; these name the waiter, the
-          # lock, and the blocking statement in the Postgres log. Service containers take no -c flags,
-          # and ALTER SYSTEM runs outside a transaction, so each setting is its own statement.
-          bun -e 'import postgres from "postgres"; const sql = postgres(process.env.DATABASE_URL); for (const setting of ["log_lock_waits = on", "deadlock_timeout = 1000", "log_min_duration_statement = 20000"]) await sql.unsafe(`ALTER SYSTEM SET ${setting}`); await sql`SELECT pg_reload_conf()`; await sql.end()'
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            docker exec sim-pg17 pg_isready -U postgres -d sim_test >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          for i in $(seq 1 60); do
+            docker exec sim-redis redis-cli ping >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          if [ "${{ matrix.provision }}" = "push" ]; then
+            for i in $(seq 1 60); do
+              docker exec sim-pg16 pg_isready -U postgres -d sim_test >/dev/null 2>&1 && break
+              sleep 0.5
+            done
+          fi
+          docker exec sim-pg17 psql -U postgres -d sim_test -v ON_ERROR_STOP=1 -c \
+            'CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS btree_gin; CREATE EXTENSION IF NOT EXISTS pg_trgm;'
           bun run db:${{ matrix.provision }}
+          if [ "${{ matrix.provision }}" = "migrate" ]; then
+            bun run db:migrate
+          fi
+          docker exec sim-pg17 psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c \
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'sim_test' AND pid <> pg_backend_pid();" >/dev/null
+          for suffix in db rt $(seq 1 16); do
+            docker exec sim-pg17 psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c \
+              "CREATE DATABASE sim_test_${suffix} TEMPLATE sim_test;" >/dev/null
+          done
 
-      - name: Verify migration replay is a no-op
-        if: matrix.provision == 'migrate' && matrix.shard == 'db'
-        working-directory: packages/db
-        run: bun run db:migrate
+      - name: Run all integration suites in parallel across isolated databases
+        run: |
+          set -euo pipefail
+          log_dir="$RUNNER_TEMP/integration-logs"
+          mkdir -p "$log_dir"
+          declare -A pids=()
+          names=()
 
-      - name: Run packages/db integration tests
-        if: matrix.shard == 'db'
-        working-directory: packages/db
-        run: bun run test --mode integration
+          launch() {
+            local name=$1
+            shift
+            names+=("$name")
+            "$@" > "$log_dir/$name.log" 2>&1 &
+            pids["$name"]=$!
+          }
 
-      - name: Run apps/sim integration tests
-        if: matrix.shard != 'db'
-        working-directory: apps/sim
-        # A non-UTC process zone keeps timestamp-without-time-zone handling honest.
-        env:
-          TZ: America/Los_Angeles
-        run: bun run test --mode integration --shard=${{ matrix.shard }}/8
+          launch "packages-db" env \
+            DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_db" \
+            TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_db" \
+            TEST_REDIS_URL="redis://127.0.0.1:6379/17" \
+            bun run --cwd packages/db test --mode integration
 
-      - name: Run apps/realtime integration tests
-        if: matrix.shard == 'db'
-        working-directory: apps/realtime
-        run: bun run test --mode integration
+          launch "apps-realtime" env \
+            DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_rt" \
+            TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_rt" \
+            TEST_REDIS_URL="redis://127.0.0.1:6379/18" \
+            bun run --cwd apps/realtime test --mode integration
 
-      - name: Verify cumulative billing timeout recovery on PostgreSQL 16
-        if: matrix.provision == 'push' && matrix.shard == 'db'
-        working-directory: apps/sim
-        env:
-          TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5433/sim_test
-        run: >-
-          bun run test --mode integration lib/billing/core/usage-log.integration.ts
-          --outputFile.json=test-results/integration-pg16.json
+          if [ "${{ matrix.provision }}" = "push" ]; then
+            launch "pg16-billing" env \
+              DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5433/sim_test" \
+              TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5433/sim_test" \
+              TEST_REDIS_URL="redis://127.0.0.1:6379/19" \
+              bun run --cwd apps/sim test --mode integration lib/billing/core/usage-log.integration.ts \
+              --outputFile.json=test-results/integration-pg16.json
+          fi
+
+          for shard in $(seq 1 16); do
+            launch "sim-shard-${shard}" env \
+              TZ=America/Los_Angeles \
+              DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_${shard}" \
+              TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_${shard}" \
+              TEST_REDIS_URL="redis://127.0.0.1:6379/${shard}" \
+              INTEGRATION_REPORT_PATH="test-results/integration-${shard}.json" \
+              bun run --cwd apps/sim test --mode integration --shard="${shard}/16"
+          done
+
+          failed=0
+          for name in "${names[@]}"; do
+            if wait "${pids[$name]}"; then
+              summary=$(grep -E 'Test Files|Tests |Duration ' "$log_dir/$name.log" | tail -n 3 | tr '\n' ' ')
+              echo "PASS $name: $summary"
+            else
+              echo "::error::Integration suite $name failed"
+              echo "::group::Failed output: $name"
+              cat "$log_dir/$name.log"
+              echo "::endgroup::"
+              failed=1
+            fi
+          done
+          exit "$failed"
 
       - name: Upload integration test reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: integration-reports-${{ matrix.provision }}-${{ matrix.shard }}
+          name: integration-reports-${{ matrix.provision }}
           path: |
             packages/db/test-results/*.json
             apps/sim/test-results/*.json
@@ -199,60 +224,46 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  # Acceptance suites that cross a real HTTP boundary, one job per app, each on its own database.
-  # Off the integration jobs' path: the SCIM app boots hosted, which starts background usage replay
-  # against DATABASE_URL, so it must never share a database with suites asserting on billing rows.
-  # The suites exercise HTTP behavior rather than a provisioning path, so they run once, against
-  # the production (migrate) path. Each group's app environment lives in http-e2e.sh.
-  #
-  # All groups reuse the production build; compiling routes is not part of HTTP acceptance.
-  # Starts beside build (e2e) rather than after it: checkout, install, services and migrations
-  # (about a minute on a hosted runner) overlap the build, and the job then waits for the build's
-  # artifact. The wait and the suite each carry their own bound, so a slow build never shortens
-  # the suite's: the job's bound is their sum plus setup.
+  # Consolidated HTTP and browser acceptance suites: packs all 14 suites into 4 parallel batches
+  # on Graphide CI runners with isolated per-suite Postgres DBs (tmpfs) and dedicated Redis ports,
+  # shared Playwright browser & apt caches, and parallel chromium/webkit markdown-viewer execution.
   e2e:
-    name: e2e (${{ matrix.group }})
+    name: e2e (${{ matrix.batch }})
     needs: changes
     if: needs.changes.outputs.http == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 48
+    runs-on: *runner-32
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: read
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.changes.outputs.http_matrix) }}
-    services:
-      postgres:
-        image: pgvector/pgvector:pg17
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: sim_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d sim_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      # Redis is required: every app server the suites start connects to it.
-      redis:
-        image: redis:8.2-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+      matrix:
+        include:
+          - batch: batch-1
+            groups: browser-extension-composer scim cli desktop-inbox seo
+            browsers: chromium
+            needs_scim_hosts: 'true'
+            needs_isolated_vm: 'false'
+          - batch: batch-2
+            groups: browser-extension-navigation stop-after assistant-actions workflow-code-ui
+            browsers: chromium
+            needs_scim_hosts: 'false'
+            needs_isolated_vm: 'false'
+          - batch: batch-3
+            groups: browser-extension-access search-permissions markdown-viewer-chromium
+            browsers: chromium webkit
+            needs_scim_hosts: 'false'
+            needs_isolated_vm: 'false'
+          - batch: batch-4
+            groups: organization-search markdown-viewer-webkit project-files
+            browsers: chromium webkit
+            needs_scim_hosts: 'false'
+            needs_isolated_vm: 'true'
     env:
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sim_test
       BETTER_AUTH_SECRET: http-e2e-ci-secret-at-least-32-characters
       E2E_APP_SERVER: start
-      E2E_APP_PUBLIC_URL: ${{ matrix.group == 'scim' && 'http://scim-e2e.sim.ai:3017' || '' }}
-      INTERNAL_API_BASE_URL: ${{ matrix.group == 'scim' && 'http://127.0.0.1:3017' || '' }}
-      TRUSTED_ORIGINS: ${{ matrix.group == 'scim' && 'http://127.0.0.1:3017' || '' }}
       PROJECT_FILES_E2E_APP_SERVER: start
       ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
 
@@ -260,39 +271,89 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
+      - name: Start tmpfs Postgres and per-group Redis containers
+        run: |
+          set -euo pipefail
+          (docker run -d --name sim-pg17 -p 5432:5432 \
+            --tmpfs /var/lib/postgresql/data:rw,size=4g \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sim_test \
+            pgvector/pgvector:pg17 \
+            -c fsync=off -c full_page_writes=off -c synchronous_commit=on \
+            -c max_connections=250 -c shared_buffers=1GB) &
+          p_pg=$!
+          docker pull -q redis:8.2-alpine
+          port=6381
+          for g in ${{ matrix.groups }}; do
+            docker run -d --name "sim-redis-${port}" -p "${port}:6379" \
+              redis:8.2-alpine redis-server --save "" --appendonly no >/dev/null
+            port=$((port + 1))
+          done
+          wait "$p_pg"
+
       - name: Setup workspace
         uses: ./.github/actions/setup
         with:
-          provider: github
+          provider: ${{ vars.CI_PROVIDER }}
 
-      # No suite survives a database crash; see the script for what this does and does not change.
-      - name: Turn off Postgres crash durability
-        working-directory: packages/db
-        run: bun scripts/tune-ci-postgres.ts
-
-      # Browser system libraries, as downloaded .deb files, per runner image and group (each group
-      # installs its own browsers); install-playwright.sh reads and fills it.
-      - name: Read the runner image
-        id: runner-image
-        run: echo "version=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
-
-      # Restores the newest saved set by prefix. A cache key is never overwritten, so a run that had
-      # to add packages saves a new one below.
-      - name: Restore browser system packages
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      - name: Cache Playwright browsers and system packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
-          path: ~/.cache/playwright-apt
-          key: playwright-apt-${{ steps.runner-image.outputs.version }}-${{ hashFiles('bun.lock') }}-${{ matrix.group }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: playwright-apt-${{ steps.runner-image.outputs.version }}-${{ hashFiles('bun.lock') }}-${{ matrix.group }}-
+          path: |
+            ~/.cache/ms-playwright
+            ~/.cache/playwright-apt
+          key: playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-${{ matrix.batch }}
+          restore-keys: |
+            playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-
+            playwright-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      # Migrations create their own extensions, as on a fresh self-hosted install.
-      - name: Provision the database through migrations
-        if: matrix.group != 'project-files'
-        working-directory: packages/db
-        run: bun run db:migrate
+      - name: Prepare database, Playwright browsers, and native addons while build (e2e) runs
+        env:
+          HTTP_MATRIX: ${{ needs.changes.outputs.http_matrix }}
+        run: |
+          set -euo pipefail
+          (
+            for i in $(seq 1 60); do
+              docker exec sim-pg17 pg_isready -U postgres -d sim_test >/dev/null 2>&1 && break
+              sleep 0.5
+            done
+            (cd packages/db && bun run db:migrate)
+            docker exec sim-pg17 psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c \
+              "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'sim_test' AND pid <> pg_backend_pid();" >/dev/null
+            idx=1
+            for g in ${{ matrix.groups }}; do
+              if [ "$g" != "project-files" ]; then
+                docker exec sim-pg17 psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c \
+                  "CREATE DATABASE sim_test_${idx} TEMPLATE sim_test;" >/dev/null
+              fi
+              idx=$((idx + 1))
+            done
+          ) &
+          p_db=$!
 
-      # A failed or cancelled build fails this job here instead of leaving it waiting.
-      # build (e2e)'s own bound.
+          (
+            cd apps/sim
+            PLAYWRIGHT_APT_CACHE="$HOME/.cache/playwright-apt" \
+              bash ../../.github/scripts/install-playwright.sh ${{ matrix.browsers }}
+          ) &
+          p_pw=$!
+
+          p_ivm=""
+          if [ "${{ matrix.needs_isolated_vm }}" = "true" ]; then
+            (
+              cd apps/sim
+              addon_dir="$(node -p 'require("node:path").dirname(require.resolve("isolated-vm/package.json", { paths: ["."] }))')"
+              cd "$addon_dir"
+              JOBS=8 bun run install
+            ) &
+            p_ivm=$!
+          fi
+
+          if [ "${{ matrix.needs_scim_hosts }}" = "true" ]; then
+            printf '127.0.0.1 scim-e2e.sim.ai\n' | sudo tee -a /etc/hosts >/dev/null
+          fi
+
+          wait "$p_db" "$p_pw" ${p_ivm:+"$p_ivm"}
+
       - name: Wait for the production build
         timeout-minutes: 25
         env:
@@ -306,9 +367,6 @@ jobs:
           name: next-build
           path: ${{ runner.temp }}
 
-      # A hosted build (NEXT_PUBLIC_APP_URL on sim.ai) prerenders every post; the build production
-      # images use prerenders none. The URL itself is no marker: next.config's redirects name
-      # www.sim.ai in every build.
       - &extract-e2e-build
         name: Extract the production build
         run: |
@@ -317,130 +375,163 @@ jobs:
             apps/sim/.next/prerender-manifest.json > /dev/null ||
             { echo "::error::The build prerendered posts (a hosted build) or has no prerender manifest."; exit 1; }
 
-      # JOBS=4 caps node-gyp parallelism as docker/app.Dockerfile does (laverdet/isolated-vm#428).
-      - name: Build native isolate addon for Project file rendering
-        if: matrix.group == 'project-files'
-        working-directory: apps/sim
+      - name: Run batch end-to-end suites in parallel
+        timeout-minutes: 20
         env:
-          JOBS: 4
+          HTTP_MATRIX: ${{ needs.changes.outputs.http_matrix }}
         run: |
-          addon_dir="$(node -p 'require("node:path").dirname(require.resolve("isolated-vm/package.json", { paths: ["."] }))')"
-          cd "$addon_dir"
-          bun run install
+          set -euo pipefail
+          base_temp="$RUNNER_TEMP"
+          log_dir="$base_temp/e2e-batch-logs"
+          mkdir -p "$log_dir"
+          declare -A pids=()
+          launched=()
 
-      - name: Map the hosted SCIM fixture to loopback
-        if: matrix.group == 'scim'
-        run: printf '127.0.0.1 scim-e2e.sim.ai\n' | sudo tee -a /etc/hosts
+          idx=1
+          port=6381
+          for entry in ${{ matrix.groups }}; do
+            actual_group="$entry"
+            extra_env=()
+            if [ "$entry" = "markdown-viewer-chromium" ]; then
+              actual_group="markdown-viewer"
+              extra_env+=(MARKDOWN_VIEWER_E2E_BROWSER=chromium)
+            elif [ "$entry" = "markdown-viewer-webkit" ]; then
+              actual_group="markdown-viewer"
+              extra_env+=(MARKDOWN_VIEWER_E2E_BROWSER=webkit)
+            fi
 
-      # The former 20-minute job bound less its setup; its slowest passing run took 18.3 minutes.
-      # Cut short, it fails the step, so the report and server-log uploads below still run.
-      - name: Run end-to-end suites
-        timeout-minutes: 19
-        working-directory: apps/sim
-        run: PLAYWRIGHT_APT_CACHE="$HOME/.cache/playwright-apt" bash ../../.github/scripts/http-e2e.sh "${{ matrix.group }}"
+            if jq -e --arg g "$actual_group" '.include | any(.group == $g)' <<< "$HTTP_MATRIX" >/dev/null; then
+              if [ "$actual_group" = "scim" ]; then
+                extra_env+=(
+                  E2E_APP_PUBLIC_URL=http://scim-e2e.sim.ai:3017
+                  INTERNAL_API_BASE_URL=http://127.0.0.1:3017
+                  TRUSTED_ORIGINS=http://127.0.0.1:3017
+                )
+              fi
+              sub_temp="$base_temp/sub-$entry"
+              mkdir -p "$sub_temp"
+              launched+=("$entry")
+              (
+                cd apps/sim
+                env \
+                  RUNNER_TEMP="$sub_temp" \
+                  DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_${idx}" \
+                  REDIS_URL="redis://127.0.0.1:${port}" \
+                  PLAYWRIGHT_APT_CACHE="$HOME/.cache/playwright-apt" \
+                  "${extra_env[@]}" \
+                  bash ../../.github/scripts/http-e2e.sh "$actual_group"
+              ) > "$log_dir/$entry.log" 2>&1 &
+              pids["$entry"]=$!
+            else
+              echo "Skipping $entry (not selected by changes)"
+            fi
+            idx=$((idx + 1))
+            port=$((port + 1))
+          done
 
-      # Packages installed fine even when the suite then fails, so both steps run unless cancelled.
-      - name: Check for new browser system packages
-        id: apt-cache
-        if: ${{ !cancelled() }}
-        run: |
-          if [ -f "$HOME/.cache/playwright-apt/.updated" ]; then
-            rm "$HOME/.cache/playwright-apt/.updated"
-            echo 'updated=true' >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Save browser system packages
-        if: ${{ !cancelled() && steps.apt-cache.outputs.updated == 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        with:
-          path: ~/.cache/playwright-apt
-          key: playwright-apt-${{ steps.runner-image.outputs.version }}-${{ hashFiles('bun.lock') }}-${{ matrix.group }}-${{ github.run_id }}-${{ github.run_attempt }}
+          failed=0
+          for entry in "${launched[@]}"; do
+            if wait "${pids[$entry]}"; then
+              echo "PASS e2e ($entry)"
+              tail -n 5 "$log_dir/$entry.log" | sed "s/^/  [$entry] /"
+            else
+              echo "::error::e2e ($entry) failed"
+              echo "::group::Failed output: e2e ($entry)"
+              cat "$log_dir/$entry.log"
+              echo "::endgroup::"
+              failed=1
+            fi
+          done
+          exit "$failed"
 
       - name: Upload acceptance timing and coverage reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-reports-${{ matrix.group }}
+          name: e2e-reports-${{ matrix.batch }}
           path: |
-            ${{ runner.temp }}/e2e/**/*.json
-            ${{ runner.temp }}/e2e/browser-extension*/**/*.png
-            ${{ runner.temp }}/e2e/*-ui-report.json.artifacts/*.png
-            ${{ runner.temp }}/e2e/markdown-viewer-ui-report.json.artifacts/fixture.md
+            ${{ runner.temp }}/sub-*/e2e/**/*.json
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Upload end-to-end reports and server logs
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: http-e2e-${{ matrix.group }}
-          path: ${{ runner.temp }}/e2e/
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # Browser suites reuse the production build, avoiding dev-route compiles.
-  # Each job has its own database and runtime flags; the build reads public env at startup.
-  # Each browser partitions the full viewport list across two shards, including future additions.
-  #
-  # 8 vCPU: `next start`, Postgres, the realtime server and one Playwright browser would fit a 4
-  # vCPU runner's 16 GB, but the suite is timing-sensitive, and CPU contention between the browser
-  # and the server is what turns a slow tap into a flake.
+  # Mobile browser suites reuse the production build and start alongside build (e2e)
+  # instead of blocking on it. Native cached Playwright Chromium/WebKit on Graphide CI runners.
   e2e-production:
     name: e2e (${{ matrix.name }})
-    needs: [changes, e2e-build]
+    needs: changes
     if: needs.changes.outputs.production == 'true'
-    runs-on: ${{ (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: *runner-16
     timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.production_matrix) }}
-    services:
-      postgres:
-        image: pgvector/pgvector:pg17
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: sim_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d sim_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      # Redis is required: the app server refuses to start without it.
-      redis:
-        image: redis:8.2-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sim_test
+      REDIS_URL: redis://127.0.0.1:6379
       BETTER_AUTH_SECRET: http-e2e-ci-secret-at-least-32-characters
       ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
 
     steps:
-      - *checkout-mirror
-      - *checkout-plain
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
+      - name: Start tmpfs Postgres and Redis containers
+        run: |
+          set -euo pipefail
+          (docker run -d --name sim-pg17 -p 5432:5432 \
+            --tmpfs /var/lib/postgresql/data:rw,size=2g \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sim_test \
+            pgvector/pgvector:pg17 \
+            -c fsync=off -c full_page_writes=off -c synchronous_commit=on) &
+          p1=$!
+          (docker run -d --name sim-redis -p 6379:6379 \
+            redis:8.2-alpine redis-server --save "" --appendonly no) &
+          p2=$!
+          wait "$p1" "$p2"
 
       - name: Setup workspace
         uses: ./.github/actions/setup
         with:
           provider: ${{ vars.CI_PROVIDER }}
 
-      # No suite survives a database crash; see the script for what this does and does not change.
-      - name: Turn off Postgres crash durability
-        working-directory: packages/db
-        run: bun scripts/tune-ci-postgres.ts
+      - name: Cache Playwright browsers and system packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            ~/.cache/playwright-apt
+          key: playwright-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-${{ matrix.browser }}
+          restore-keys: |
+            playwright-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-
+            playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-
 
-      - name: Provision the database through migrations
-        working-directory: packages/db
-        run: bun run db:migrate
+      - name: Provision database and Playwright browser while build (e2e) runs
+        run: |
+          set -euo pipefail
+          (
+            for i in $(seq 1 60); do
+              docker exec sim-pg17 pg_isready -U postgres -d sim_test >/dev/null 2>&1 && break
+              sleep 0.5
+            done
+            (cd packages/db && bun run db:migrate)
+          ) &
+          p1=$!
+          (
+            cd apps/sim
+            PLAYWRIGHT_APT_CACHE="$HOME/.cache/playwright-apt" \
+              bash ../../.github/scripts/install-playwright.sh --only-shell "${{ matrix.browser }}"
+          ) &
+          p2=$!
+          wait "$p1" "$p2"
+
+      - name: Wait for the production build
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/wait-for-e2e-build.sh
 
       - *download-e2e-build
       - *extract-e2e-build
@@ -451,38 +542,10 @@ jobs:
         env:
           MOBILE_E2E_BROWSER: ${{ matrix.browser }}
           MOBILE_E2E_SHARD: ${{ matrix.shard }}
+          PLAYWRIGHT_APT_CACHE: ${{ runner.temp }}/pw-apt-unused
         run: |
           unset PLAYWRIGHT_WEBKIT_WS_ENDPOINT
-          if [ "${{ matrix.browser == 'webkit' && (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') }}" = true ]; then
-            webkit_state="$RUNNER_TEMP/playwright-webkit-server"
-            trap '
-              status=$?
-              trap - EXIT INT TERM
-              if ! bash ../../.github/scripts/playwright-server.sh stop "$webkit_state"; then
-                echo "::error::Owned WebKit server cleanup failed." >&2
-                if [ "$status" -eq 0 ]; then status=1; fi
-              fi
-              exit "$status"
-            ' EXIT
-            trap 'exit 130' INT
-            trap 'exit 143' TERM
-            PLAYWRIGHT_WEBKIT_WS_ENDPOINT=$(bash ../../.github/scripts/playwright-server.sh start "$webkit_state")
-            export PLAYWRIGHT_WEBKIT_WS_ENDPOINT
-          fi
-          bash ../../.github/scripts/http-e2e.sh "${{ matrix.group }}"
-
-      - name: Stop the owned WebKit server
-        if: always() && matrix.browser == 'webkit' && (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && steps.acceptance.outcome != 'skipped'
-        run: bash .github/scripts/playwright-server.sh stop "$RUNNER_TEMP/playwright-webkit-server"
-
-      - name: Upload WebKit server failure logs
-        if: failure() && matrix.browser == 'webkit' && (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: webkit-server-${{ matrix.artifact }}
-          path: ${{ runner.temp }}/playwright-webkit-server/
-          if-no-files-found: ignore
-          retention-days: 7
+          PLAYWRIGHT_APT_CACHE="$HOME/.cache/playwright-apt" bash ../../.github/scripts/http-e2e.sh "${{ matrix.group }}"
 
       - name: Upload end-to-end reports and server logs
         if: failure()
@@ -503,15 +566,17 @@ jobs:
           retention-days: 7
 
   # Desktop tools exercise the real Electron app against the shared production build.
-  # Hosted 4-vCPU runs passed both shards within 14 seconds of 8-vCPU; production peak ~4 GB.
-  # Two runners: the lease-lapse test sleeps through a long import and then a lease (~3 min), as
-  # long as the rest of the spec together, so on one runner it set the time for every run.
+  # Starts alongside build (e2e) and overlaps setup, Postgres migration, Electron apt libs,
+  # and desktop shell bundling with the Next.js build instead of blocking on it.
   desktop-live:
     name: desktop-live (${{ matrix.tests }})
-    needs: [changes, e2e-build]
+    needs: changes
     if: needs.changes.outputs.desktop_live == 'true'
-    runs-on: ${{ (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: *runner-16
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -520,58 +585,80 @@ jobs:
             filter: --grep @lease-lapse
           - tests: rest
             filter: --grep-invert @lease-lapse
-    services:
-      postgres:
-        image: pgvector/pgvector:pg17
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: sim_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d sim_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      redis:
-        image: redis:8.2-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sim_test
+      REDIS_URL: redis://127.0.0.1:6379
       BETTER_AUTH_SECRET: desktop-live-e2e-ci-secret-at-least-32-characters
       ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
 
     steps:
-      - *checkout-mirror
-      - *checkout-plain
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+
+      - name: Start tmpfs Postgres and Redis containers
+        run: |
+          set -euo pipefail
+          (docker run -d --name sim-pg17 -p 5432:5432 \
+            --tmpfs /var/lib/postgresql/data:rw,size=2g \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sim_test \
+            pgvector/pgvector:pg17 \
+            -c fsync=off -c full_page_writes=off -c synchronous_commit=on) &
+          p1=$!
+          (docker run -d --name sim-redis -p 6379:6379 \
+            redis:8.2-alpine redis-server --save "" --appendonly no) &
+          p2=$!
+          wait "$p1" "$p2"
 
       - name: Setup workspace
         uses: ./.github/actions/setup
         with:
           provider: ${{ vars.CI_PROVIDER }}
 
-      # No suite survives a database crash; see the script for what this does and does not change.
-      - name: Turn off Postgres crash durability
-        working-directory: packages/db
-        run: bun scripts/tune-ci-postgres.ts
+      - name: Cache Electron system libraries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+        with:
+          path: ~/.cache/electron-apt
+          key: electron-apt-v1-${{ runner.os }}-${{ runner.arch }}
+          restore-keys: electron-apt-v1-${{ runner.os }}-
 
-      - name: Provision the database through migrations
-        working-directory: packages/db
-        run: bun run db:migrate
+      - name: Provision database, install Electron libs, and bundle desktop shell while build (e2e) runs
+        run: |
+          set -euo pipefail
+          (
+            for i in $(seq 1 60); do
+              docker exec sim-pg17 pg_isready -U postgres -d sim_test >/dev/null 2>&1 && break
+              sleep 0.5
+            done
+            (cd packages/db && bun run db:migrate)
+          ) &
+          p1=$!
+          (
+            if compgen -G "$HOME/.cache/electron-apt/*.deb" >/dev/null && \
+               sudo DEBIAN_FRONTEND=noninteractive dpkg -i "$HOME/.cache/electron-apt"/*.deb >/dev/null 2>&1; then
+              echo "Installed Electron system libs from cache"
+            else
+              sudo DEBIAN_FRONTEND=noninteractive apt-get -f install -y >/dev/null 2>&1 || true
+              sudo apt-get update -q
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq xvfb libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1 \
+                libxtst6 libatk-bridge2.0-0t64 libxkbcommon0 > /dev/null
+              mkdir -p "$HOME/.cache/electron-apt"
+              cp /var/cache/apt/archives/*.deb "$HOME/.cache/electron-apt"/ 2>/dev/null || true
+            fi
+          ) &
+          p2=$!
+          (cd apps/desktop && bun run scripts/build.ts) &
+          p3=$!
+          wait "$p1" "$p2" "$p3"
+
+      - name: Wait for the production build
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/wait-for-e2e-build.sh
 
       - *download-e2e-build
       - *extract-e2e-build
 
-      # Chat switches, Stop, sign-out, approval, the dormant-executor round trip, and background
-      # runs across a chat switch and a network cut. The spec runs the recording proxy (the app's
-      # public origin) and the stand-in worker.
       - name: Verify desktop tools in the Electron app against a local app
         env:
           NEXT_PUBLIC_APP_URL: http://127.0.0.1:3020
@@ -593,8 +680,6 @@ jobs:
           report_dir="$RUNNER_TEMP/e2e"
           next_log="$report_dir/desktop-tools-next.log"
           mkdir -p "$report_dir"
-          # Each app runs in its own session under an E2E_APP tag, and stop-session.sh returns once
-          # every process it started has exited.
           realtime_tag="desktop-realtime-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$$"
           server_tag="desktop-tools-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$$"
           start_sim() {
@@ -617,13 +702,6 @@ jobs:
             exit "$status"
           }
           trap finish EXIT
-          # The apps boot while the runner installs Electron's libraries and bundles the shell.
-          sudo apt-get update -q
-          sudo apt-get install -yq xvfb libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1 \
-            libxtst6 libatk-bridge2.0-0t64 libxkbcommon0 > /dev/null
-          # Bundle only: `bun run build` also fetches the macOS node-pty prebuilds for packaging,
-          # which a Linux run does not use.
-          (cd apps/desktop && bun run scripts/build.ts)
           started=$SECONDS
           until curl --fail --silent --max-time 10 http://127.0.0.1:3021/api/health > /dev/null &&
             curl --fail --silent --max-time 10 http://127.0.0.1:3023/health > /dev/null; do
@@ -633,9 +711,9 @@ jobs:
             fi
             kill -0 "$realtime_pid" 2>/dev/null || { tail -n 200 "$report_dir/desktop-tools-realtime.log"; exit 1; }
             [ $((SECONDS - started)) -lt "$READY_TIMEOUT_SECONDS" ] || { echo '::error::Local app did not become ready'; exit 1; }
-            sleep 2
+            sleep 1
           done
-          echo "Local apps ready $((SECONDS - started))s after the Electron bundle"
+          echo "Local apps ready $((SECONDS - started))s"
           cd apps/desktop
           SIM_DESKTOP_E2E_SIM_URL=http://127.0.0.1:3021 \
           SIM_DESKTOP_E2E_PROXY_PORT=3020 \
@@ -665,31 +743,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Lint, audits, type-check and the schema sync check: about two minutes of mostly cached work,
-  # kept off the test shards so neither waits on the other.
+  # Lint, audits (73 audits running across all cores), type-check and schema sync check.
   lint:
     name: lint
     needs: changes
-    runs-on: &runner-4vcpu ${{ (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: *runner-32
     timeout-minutes: 15
 
     steps:
-      # The diff-based audits below need a base commit to read, and the default
-      # depth of 1 clones a single commit with no parent. They normally fetch
-      # their base by SHA (see "Resolve base ref"), so this depth only covers the
-      # `HEAD~1` fallback — but without it that fallback resolves to nothing.
-      #
-      # Worth stating because the failure was invisible for so long: the migration
-      # audit read the resulting `git diff` failure as "no migrations changed" and
-      # exited 0, so it had never actually run on a push build.
-      # Same provider/trust split as the build jobs' checkout.
-      - name: Checkout code (mirror)
-        if: (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
-        uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
-        with:
-          fetch-depth: 2
       - name: Checkout code
-        if: (vars.CI_PROVIDER != '' && vars.CI_PROVIDER != 'blacksmith') || github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           fetch-depth: 2
@@ -700,9 +762,6 @@ jobs:
           provider: ${{ vars.CI_PROVIDER }}
           turbo-cache-key: turbo-cache
 
-      # Surfaces known CVEs in the dependency tree. Non-blocking until the
-      # existing advisory backlog is triaged, then flip to a required gate by
-      # removing continue-on-error.
       - name: Security audit
         run: bun audit
         continue-on-error: true
@@ -711,52 +770,23 @@ jobs:
         run: |
           FILE="apps/sim/lib/core/config/env-flags.ts"
           ERRORS=""
-
           echo "Checking for hardcoded boolean env flags..."
-
-          # Use perl for multiline matching to catch both:
-          #   export const isHosted = true
-          #   export const isHosted =
-          #     true
           HARDCODED=$(perl -0777 -ne 'while (/export const (is[A-Za-z]+)\s*=\s*\n?\s*(true|false)\b/g) { print "  $1 = $2\n" }' "$FILE")
-
           if [ -n "$HARDCODED" ]; then
             ERRORS="${ERRORS}\n❌ Env flags must not be hardcoded to boolean literals!\n\nFound hardcoded flags:\n${HARDCODED}\n\nEnv flags should derive their values from environment variables.\n"
           fi
-
           echo "Checking env flag naming conventions..."
-
-          # Check that all export const (except functions) start with 'is'
-          # This finds exports like "export const someFlag" that don't start with "is" or "get"
           BAD_NAMES=$(grep -E "^export const [a-z]" "$FILE" | grep -vE "^export const (is|get)" | sed 's/export const \([a-zA-Z]*\).*/  \1/')
-
           if [ -n "$BAD_NAMES" ]; then
             ERRORS="${ERRORS}\n❌ Env flags must use 'is' prefix for boolean flags!\n\nFound incorrectly named flags:\n${BAD_NAMES}\n\nExample: 'hostedMode' should be 'isHostedMode'\n"
           fi
-
           if [ -n "$ERRORS" ]; then
             echo ""
             echo -e "$ERRORS"
             exit 1
           fi
-
           echo "✅ All env flags are properly configured"
 
-      # One fetch for both base-ref audits, and no `|| true`: a swallowed fetch leaves
-      # the base ref absent, which neither audit can tell apart from a branch that
-      # changed nothing. The block-registry check at least degrades to a visible
-      # `⚠ … skipping` line; the migration audit printed `✓ No new migrations to
-      # check` and exited 0, clearing the only guard on production DDL.
-      #
-      # Depth stays at 1 — without a merge-base the migration audit diffs the two
-      # tips, which under `--diff-filter=AM` is exactly the migrations new here.
-      #
-      # On push the base is `github.event.before`, the tip the branch had before
-      # this push — not `HEAD~1`, which names only the last commit and would let a
-      # multi-commit push slip every earlier commit's migrations past the audit.
-      # It is fetched by SHA at depth 1; the audits diff two tips and need no
-      # common ancestry. An all-zero `before` means the branch is new and has no
-      # predecessor to diff, so `HEAD~1` remains the fallback there.
       - name: Resolve base ref for diff-based audits
         id: audit_base
         run: |
@@ -777,8 +807,6 @@ jobs:
       - name: Lint code
         run: bun run lint:check
 
-      # Workflow syntax, expressions, `needs` references and runner labels. ShellCheck stays off
-      # here: the existing run blocks carry info-level findings that are their own cleanup.
       - name: Lint workflows
         env:
           ACTIONLINT_VERSION: 1.7.12
@@ -797,29 +825,18 @@ jobs:
           provider: ${{ vars.CI_PROVIDER }}
           namespace: lint
 
-      # Every zero-argument `check:*` script, run concurrently. The list is derived in
-      # scripts/run-audits.ts, which also writes the per-audit timing table to the job
-      # summary and annotates failures. Audits needing a base ref stay separate below.
       - name: Repo audits
         run: bun run check:audits
 
       - name: Migration safety (zero-downtime) audit
         run: bun run check:migrations "${{ steps.audit_base.outputs.ref }}"
 
-      # A builder name is public API once a workflow file uses it, so blocks/sdk-names is add-only.
       - name: Frozen SDK names audit
         run: bun run check:sdk-names-frozen "${{ steps.audit_base.outputs.ref }}"
 
       - name: Type-check ESM maintenance scripts
         run: bun run type-check:scripts:esm
 
-      # Every affected workspace, following the same real task graph as tests. Root/unknown
-      # changes select all. packages/emcn, packages/utils,
-      # apps/desktop and apps/docs had no type check in CI at all; apps/sim's
-      # source was covered only as a side effect of `next build` in the separate
-      # `build` job. This does NOT cover apps/sim's tests — its tsconfig
-      # excludes *.test.ts(x), which carry ~2.2k errors; the `test-types` job
-      # ratchets those per file instead.
       - name: Type-check affected workspaces
         env:
           TYPECHECK_PACKAGES: ${{ needs.changes.outputs.typecheck_packages }}
@@ -848,23 +865,16 @@ jobs:
         if: always()
         run: bash .github/actions/docs-content-cache/prune.sh content
 
-  # Type errors in apps/sim's unit tests, ratcheted per file and TS code against a committed
-  # baseline (scripts/check-test-types.ts). It type-checks the whole app with its ~3.4k test files:
-  # lint's uncached apps/sim type-check alone takes ~35 s on this runner, so it gets its own job
-  # beside lint rather than a place in check:audits, which also runs on laptops. Gated like `test`.
-  # On failure the compiler output and its exit status are uploaded, so a fix can shrink the
-  # existing baseline from them (`--diagnostics <file> --update`) without a local compile; nothing
-  # ever raises the baseline.
   test-types:
     name: test-types
     needs: changes
     if: needs.changes.outputs.test_app == 'true'
-    runs-on: *runner-4vcpu
+    runs-on: *runner-16
     timeout-minutes: 10
 
     steps:
-      - *checkout-mirror
-      - *checkout-plain
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Setup workspace
         uses: ./.github/actions/setup
@@ -883,29 +893,17 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The root scripts and every workspace's Vitest suite (`bun run test`), split in two. apps/sim is
-  # about 98% of the time, so only its files are sharded; shard 1 also runs the root scripts and
-  # the other workspaces. Each shard keeps its own Turbo cache: pass-through args are part of the
-  # task hash, so a shard only ever replays its own result.
+  # Consolidated unit test job: runs root script tests, shell placeholder verification,
+  # all non-app workspace suites, and the full @sim/app unit suite concurrently on one runner.
   test:
-    name: test (${{ matrix.shard }}/${{ needs.changes.outputs.test_app == 'true' && '2' || '1' }})
+    name: test
     needs: changes
     if: needs.changes.outputs.test == 'true'
-    runs-on: ${{ needs.changes.outputs.test_app == 'true' && (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
+    runs-on: *runner-32
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.changes.outputs.test_matrix) }}
-
 
     steps:
-      - name: Checkout code (mirror)
-        if: needs.changes.outputs.test_app == 'true' && (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
-        uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
-        with:
-          fetch-depth: 2
       - name: Checkout code
-        if: needs.changes.outputs.test_app != 'true' || (vars.CI_PROVIDER != '' && vars.CI_PROVIDER != 'blacksmith') || github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           fetch-depth: 2
@@ -913,23 +911,68 @@ jobs:
       - name: Setup workspace
         uses: ./.github/actions/setup
         with:
-          provider: ${{ needs.changes.outputs.test_app != 'true' && 'github' || vars.CI_PROVIDER }}
-          turbo-cache-key: turbo-cache-test-${{ matrix.shard }}
+          provider: ${{ vars.CI_PROVIDER }}
+          turbo-cache-key: turbo-cache-test
 
-      # cloud-review-tools.test.ts runs the real helper on the runner, which shells
-      # out to rg. Blacksmith's image ships it, GitHub's doesn't.
       - name: Install ripgrep
         run: command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
 
-      - name: Verify shell placeholder compilation in Bash
-        if: matrix.shard == 1 && needs.changes.outputs.test_app == 'true'
-        working-directory: apps/sim
+      - name: Run all unit tests and shell placeholder verification
         env:
+          NODE_OPTIONS: '--no-warnings --max-old-space-size=8192'
+          NEXT_PUBLIC_APP_URL: 'https://www.sim.ai'
+          DATABASE_URL: 'postgresql://postgres:postgres@localhost:5432/simstudio'
+          ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
+          TURBO_CACHE_DIR: .turbo
+          TEST_APP: ${{ needs.changes.outputs.test_app }}
+          TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
           SHELL_PLACEHOLDERS_REPORT_PATH: ${{ runner.temp }}/shell-placeholders.json
-        run: bun scripts/test-shell-placeholders-e2e.ts
+        run: |
+          set -euo pipefail
+          log_dir="$RUNNER_TEMP/unit-logs"
+          mkdir -p "$log_dir"
+          declare -A pids=()
+          names=()
+
+          launch() {
+            local name=$1
+            shift
+            names+=("$name")
+            "$@" > "$log_dir/$name.log" 2>&1 &
+            pids["$name"]=$!
+          }
+
+          launch "test-scripts" bun run test:scripts
+          if [ "$TEST_APP" = true ]; then
+            launch "shell-placeholders" bash -c 'cd apps/sim && bun scripts/test-shell-placeholders-e2e.ts'
+          fi
+          jq -e 'type == "array" and all(.[]; type == "string")' <<< "$TEST_PACKAGES" > /dev/null
+          filters=()
+          while IFS= read -r package; do filters+=("--filter=$package"); done < <(jq -r '.[]' <<< "$TEST_PACKAGES")
+          if [ "$TEST_APP" = true ] && ! jq -e 'index("@sim/app") != null' <<< "$TEST_PACKAGES" >/dev/null; then
+            filters+=("--filter=@sim/app")
+          fi
+          if [ "${#filters[@]}" -gt 0 ]; then
+            launch "turbo-tests" bunx turbo run test "${filters[@]}"
+          fi
+
+          failed=0
+          for name in "${names[@]}"; do
+            if wait "${pids[$name]}"; then
+              echo "PASS $name"
+              tail -n 6 "$log_dir/$name.log" | sed "s/^/  [$name] /"
+            else
+              echo "::error::$name failed"
+              echo "::group::Failed output: $name"
+              cat "$log_dir/$name.log"
+              echo "::endgroup::"
+              failed=1
+            fi
+          done
+          exit "$failed"
 
       - name: Upload shell placeholder execution report
-        if: failure() && matrix.shard == 1
+        if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: shell-placeholders
@@ -937,57 +980,16 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Run tests
-        env:
-          NODE_OPTIONS: '--no-warnings --max-old-space-size=8192'
-          NEXT_PUBLIC_APP_URL: 'https://www.sim.ai'
-          DATABASE_URL: 'postgresql://postgres:postgres@localhost:5432/simstudio'
-          ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000' # dummy key for CI only
-          TURBO_CACHE_DIR: .turbo
-          TEST_APP: ${{ needs.changes.outputs.test_app }}
-          TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
-          SHARD: ${{ matrix.shard }}
-        run: |
-          if [ "$SHARD" = 1 ]; then
-            bun run test:scripts
-            jq -e 'type == "array" and all(.[]; type == "string")' <<< "$TEST_PACKAGES" > /dev/null
-            filters=()
-            while IFS= read -r package; do filters+=("--filter=$package"); done < <(jq -r '.[]' <<< "$TEST_PACKAGES")
-            if [ "${#filters[@]}" -gt 0 ]; then
-              bunx turbo run test "${filters[@]}" --filter='!@sim/app'
-            fi
-          fi
-          if [ "$TEST_APP" = true ]; then
-            bunx turbo run test --filter=@sim/app -- --shard="$SHARD/2"
-          fi
-
-  # Next.js production build, in parallel with lint + tests. Sticky disks are
-  # cloned from the last committed snapshot per job and committed last-writer-
-  # wins, so concurrent mounts are safe. The bun/node_modules disks are shared
-  # with the test jobs (the lockfile-hashed key means they only ever share when the
-  # dependency tree really is identical, so LWW loss is harmless), but the Turbo
-  # cache gets its own key: with a shared key, only the last committer's new
-  # entries survive each run, so the test and build Turbo entries would evict
-  # each other nondeterministically.
-  #
-  # Runner is sized for the COLD-cache build, which is what OOM-killed the 8vcpu
-  # tier (23 kills / 1074 runs at 98% of its 30.4 GB): warm peaks ~12 GB, cold
-  # peaked 51 GB. NODE_OPTIONS' --max-old-space-size caps only Node's JS heap,
-  # not the native Turbopack workers that dominate, so it cannot prevent this.
   build:
     name: build
     needs: changes
     if: needs.changes.outputs.build == 'true'
-    runs-on: ${{ (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && 'blacksmith-16vcpu-ubuntu-2404' || 'linux-x64-8-core' }}
-    # Build durations crossed 15 minutes as the app grew (10m02 on Jul 29 AM,
-    # 14m44 after the folders/desktop/library merges, then two straight
-    # timeouts) — GitHub reports a job timeout as "cancelled". 25 keeps
-    # headroom without masking a genuine hang.
+    runs-on: *runner-32
     timeout-minutes: 25
 
     steps:
-      - *checkout-mirror
-      - *checkout-plain
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Setup workspace
         uses: ./.github/actions/setup
@@ -995,26 +997,12 @@ jobs:
           provider: ${{ vars.CI_PROVIDER }}
           turbo-cache-key: turbo-cache-build
 
-      # No `.next/cache` mount: the Turbopack persistent build cache is off. A
-      # controlled A/B on one branch (PR #6078) with a byte-identical module graph
-      # measured compile at 113s with the cache off, 162s cold with it on, and
-      # 360s warm — the cache made the same build 3.2x slower, and it grew
-      # 5.1 GB -> 12 GB across two runs of an unchanged tree, so a disk degrades
-      # the more it is used. Mounting a disk nothing reads would only cost storage.
-
-      # Running out of RAM kills the whole VM and surfaces only as "the runner
-      # has received a shutdown signal" — no mention of memory, ~12 min in. Warn
-      # with the real numbers so that failure is a one-line diagnosis instead of
-      # a mystery. Warn, never fail: a warm build peaks ~12 GB and a partial one
-      # ~28 GB, so a 32 GB runner still completes plenty of builds, and the
-      # GitHub fallback is the break-glass path — degrading it to a guaranteed
-      # failure would be worse than the risk this flags.
       - name: Check runner memory headroom
         run: |
           TOTAL_GB=$(awk '/MemTotal/ {printf "%d", $2/1048576}' /proc/meminfo)
           echo "Runner memory: ${TOTAL_GB} GB"
           if [ "$TOTAL_GB" -lt 40 ]; then
-            echo "::warning::Runner has ${TOTAL_GB} GB. A build peaks ~51 GB, so this run may be OOM-killed (reported only as 'the runner has received a shutdown signal')."
+            echo "::warning::Runner has ${TOTAL_GB} GB. A build peaks ~51 GB, so this run may be OOM-killed."
           fi
 
       - name: Build application
@@ -1026,26 +1014,19 @@ jobs:
           STRIPE_WEBHOOK_SECRET: 'dummy_secret_for_ci_only'
           RESEND_API_KEY: 'dummy_key_for_ci_only'
           AWS_REGION: 'us-west-2'
-          ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000' # dummy key for CI only
+          ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
           TURBO_CACHE_DIR: .turbo
         run: bunx turbo run build --filter=@sim/app
 
-  # The production build e2e-production serves with `next start`, built in the public-env mode
-  # production images use: NEXT_PUBLIC_APP_URL is docker/app.Dockerfile's localhost default, so
-  # every route is dynamic and NEXT_PUBLIC_* are read at start. (Images run the standalone
-  # DOCKER_BUILD server; this is the plain `next build` output.) The `build` job above keeps the
-  # hosted value, under which `next build` prerenders every post. Gated like `e2e`; its own Turbo
-  # cache key, so the two builds never evict each other's entries. 16 vCPU for the same reason as
-  # `build`: a cold build peaks at 51 GB.
   e2e-build:
     name: build (e2e)
     needs: changes
     if: needs.changes.outputs.e2e_build == 'true'
-    runs-on: ${{ (vars.CI_PROVIDER == '' || vars.CI_PROVIDER == 'blacksmith') && 'blacksmith-16vcpu-ubuntu-2404' || 'linux-x64-8-core' }}
+    runs-on: *runner-32
     timeout-minutes: 25
     steps:
-      - *checkout-mirror
-      - *checkout-plain
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Setup workspace
         uses: ./.github/actions/setup
@@ -1058,7 +1039,7 @@ jobs:
           TOTAL_GB=$(awk '/MemTotal/ {printf "%d", $2/1048576}' /proc/meminfo)
           echo "Runner memory: ${TOTAL_GB} GB"
           if [ "$TOTAL_GB" -lt 40 ]; then
-            echo "::warning::Runner has ${TOTAL_GB} GB. A cold-cache build peaks ~51 GB, so this run may be OOM-killed (reported only as 'the runner has received a shutdown signal'). Warm/partial builds should still fit."
+            echo "::warning::Runner has ${TOTAL_GB} GB. A cold-cache build peaks ~51 GB."
           fi
 
       - name: Build application
@@ -1070,28 +1051,17 @@ jobs:
           STRIPE_WEBHOOK_SECRET: 'dummy_secret_for_ci_only'
           RESEND_API_KEY: 'dummy_key_for_ci_only'
           AWS_REGION: 'us-west-2'
-          ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000' # dummy key for CI only
+          ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
           TURBO_CACHE_DIR: .turbo
-          # This build is on the e2e-production critical path; its ~30 s TypeScript pass repeats what
-          # lint's type-check and the `build` job's own `next build` (generated route types too)
-          # already enforce.
           NEXT_BUILD_SKIP_TYPE_CHECK: 'true'
           NEXT_BUILD_SKIP_SOURCE_MAPS: 'true'
         run: bunx turbo run build --filter=@sim/app
 
-      # Everything `next start` reads, including the spreadsheet parse worker it spawns (named, so a
-      # missing bundle fails packaging as it fails docker/app.Dockerfile); node_modules and the source
-      # tree come from e2e-production's own checkout and setup, at the same workspace path and
-      # lockfile. Source maps are over half the build and only serve stack traces and devtools, which
-      # the suite never reads.
       - name: Package the build for e2e-production
         run: >-
-          tar -I 'zstd -T0' -cf "$RUNNER_TEMP/next-build.tar.zst" -C apps/sim
+          tar -I 'zstd -T0 -1' -cf "$RUNNER_TEMP/next-build.tar.zst" -C apps/sim
           --exclude .next/cache --exclude .next/trace --exclude '*.map' .next dist/xlsx-worker.mjs
 
-      # Already zstd-compressed, so stored without zip compression. `overwrite` lets a re-run of
-      # this job replace the earlier attempt's build; three days covers re-running a failed shard
-      # after a weekend.
       - name: Upload the build for e2e-production
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1102,19 +1072,12 @@ jobs:
           overwrite: true
           retention-days: 3
 
-  # One status for every check above: the single check to require on a branch ruleset, so adding,
-  # sharding or renaming a job never means editing the ruleset. .github/scripts/ci-gate.sh decides:
-  # a skip passes only for a gated job whose `changes` flag is exactly `false`; any other skip (a
-  # failed or skipped `changes`, a lost output, an ungated job) fails, as does a failure or a
-  # cancellation. A failed checkout fails the gate too.
-  # `always()`, not `!cancelled()`: a skipped job satisfies a required check, so a gate that skips
-  # on a cancelled run would report a cancelled head commit as passing.
   ci:
     name: ci
     needs:
       [changes, integration, e2e, e2e-production, desktop-live, lint, test-types, test, build, e2e-build]
     if: ${{ always() }}
-    runs-on: *runner-2vcpu
+    runs-on: *runner-16
     timeout-minutes: 5
     steps:
       - name: Checkout code
