@@ -64,11 +64,11 @@ jobs:
           retention-days: 7
 
   # Consolidated real-infrastructure integration tests: runs both schema provisioning paths
-  # (push and migrate) across 2 halves (4 jobs total, down from 18) on Graphide CI runners with
-  # tmpfs Postgres (fsync=off, full_page_writes=off, synchronous_commit=on), 8 isolated DBs per VM,
-  # and a dedicated Redis container per shard (preventing Redis pub/sub crosstalk across DBs).
+  # (push and migrate) in 2 jobs (down from 18) on Graphide CI runners with tmpfs Postgres
+  # (fsync=off, full_page_writes=off, synchronous_commit=on), 18 isolated DBs per VM, and a
+  # dedicated Redis container per shard (preventing Redis pub/sub crosstalk across DBs).
   integration:
-    name: integration (${{ matrix.provision }}, ${{ matrix.half }}/2)
+    name: integration (${{ matrix.provision }})
     needs: changes
     if: needs.changes.outputs.integration == 'true'
     runs-on: &runner-32 ${{ vars.CI_PROVIDER == 'github' && 'ubuntu-24.04' || 'graphide-linux-x64-32' }}
@@ -77,7 +77,6 @@ jobs:
       fail-fast: false
       matrix:
         provision: [push, migrate]
-        half: [1, 2]
     env:
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sim_test
       TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sim_test
@@ -102,7 +101,7 @@ jobs:
             -c log_lock_waits=on -c deadlock_timeout=1000 -c log_min_duration_statement=20000) &
           p1=$!
           p3=""
-          if [ "${{ matrix.provision }}" = "push" ] && [ "${{ matrix.half }}" = "1" ]; then
+          if [ "${{ matrix.provision }}" = "push" ]; then
             (docker run -d --name sim-pg16 -p 5433:5432 \
               --tmpfs /var/lib/postgresql/data:rw,size=2g \
               -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sim_test \
@@ -111,7 +110,7 @@ jobs:
             p3=$!
           fi
           docker pull -q redis:8.2-alpine
-          for port in $(seq 6381 6391); do
+          for port in $(seq 6381 6399); do
             docker run -d --name "sim-redis-${port}" -p "${port}:6379" \
               redis:8.2-alpine redis-server --save "" --appendonly no >/dev/null
           done
@@ -130,7 +129,7 @@ jobs:
             docker exec sim-pg17 pg_isready -U postgres -d sim_test >/dev/null 2>&1 && break
             sleep 0.5
           done
-          if [ "${{ matrix.provision }}" = "push" ] && [ "${{ matrix.half }}" = "1" ]; then
+          if [ "${{ matrix.provision }}" = "push" ]; then
             for i in $(seq 1 60); do
               docker exec sim-pg16 pg_isready -U postgres -d sim_test >/dev/null 2>&1 && break
               sleep 0.5
@@ -139,22 +138,17 @@ jobs:
           docker exec sim-pg17 psql -U postgres -d sim_test -v ON_ERROR_STOP=1 -c \
             'CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS btree_gin; CREATE EXTENSION IF NOT EXISTS pg_trgm;'
           bun run db:${{ matrix.provision }}
-          if [ "${{ matrix.provision }}" = "migrate" ] && [ "${{ matrix.half }}" = "1" ]; then
+          if [ "${{ matrix.provision }}" = "migrate" ]; then
             bun run db:migrate
           fi
           docker exec sim-pg17 psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c \
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'sim_test' AND pid <> pg_backend_pid();" >/dev/null
-          if [ "${{ matrix.half }}" = "1" ]; then
-            dbs="db 1 2 3 4 5 6 7 8"
-          else
-            dbs="rt 9 10 11 12 13 14 15 16"
-          fi
-          for suffix in $dbs; do
+          for suffix in db rt $(seq 1 16); do
             docker exec sim-pg17 psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c \
               "CREATE DATABASE sim_test_${suffix} TEMPLATE sim_test;" >/dev/null
           done
 
-      - name: Run integration suites in parallel across isolated DB and Redis instances
+      - name: Run all integration suites in parallel across isolated DB and Redis instances
         run: |
           set -euo pipefail
           log_dir="$RUNNER_TEMP/integration-logs"
@@ -170,37 +164,29 @@ jobs:
             pids["$name"]=$!
           }
 
-          if [ "${{ matrix.half }}" = "1" ]; then
-            launch "packages-db" env \
-              DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_db" \
-              TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_db" \
-              TEST_REDIS_URL="redis://127.0.0.1:6389/15" \
-              bun run --cwd packages/db test --mode integration
+          launch "packages-db" env \
+            DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_db" \
+            TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_db" \
+            TEST_REDIS_URL="redis://127.0.0.1:6397/15" \
+            bun run --cwd packages/db test --mode integration
 
-            if [ "${{ matrix.provision }}" = "push" ]; then
-              launch "pg16-billing" env \
-                DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5433/sim_test" \
-                TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5433/sim_test" \
-                TEST_REDIS_URL="redis://127.0.0.1:6390/15" \
-                bun run --cwd apps/sim test --mode integration lib/billing/core/usage-log.integration.ts \
-                --outputFile.json=test-results/integration-pg16.json
-            fi
+          launch "apps-realtime" env \
+            DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_rt" \
+            TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_rt" \
+            TEST_REDIS_URL="redis://127.0.0.1:6398/15" \
+            bun run --cwd apps/realtime test --mode integration
 
-            start_shard=1
-            end_shard=8
-          else
-            launch "apps-realtime" env \
-              DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_rt" \
-              TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_rt" \
-              TEST_REDIS_URL="redis://127.0.0.1:6389/15" \
-              bun run --cwd apps/realtime test --mode integration
-
-            start_shard=9
-            end_shard=16
+          if [ "${{ matrix.provision }}" = "push" ]; then
+            launch "pg16-billing" env \
+              DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5433/sim_test" \
+              TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5433/sim_test" \
+              TEST_REDIS_URL="redis://127.0.0.1:6399/15" \
+              bun run --cwd apps/sim test --mode integration lib/billing/core/usage-log.integration.ts \
+              --outputFile.json=test-results/integration-pg16.json
           fi
 
-          port=6381
-          for shard in $(seq "$start_shard" "$end_shard"); do
+          for shard in $(seq 1 16); do
+            port=$((6380 + shard))
             launch "sim-shard-${shard}" env \
               TZ=America/Los_Angeles \
               DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_${shard}" \
@@ -208,7 +194,6 @@ jobs:
               TEST_REDIS_URL="redis://127.0.0.1:${port}/15" \
               INTEGRATION_REPORT_PATH="test-results/integration-${shard}.json" \
               bun run --cwd apps/sim test --mode integration --shard="${shard}/16"
-            port=$((port + 1))
           done
 
           failed=0
@@ -230,7 +215,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: integration-reports-${{ matrix.provision }}-${{ matrix.half }}
+          name: integration-reports-${{ matrix.provision }}
           path: |
             packages/db/test-results/*.json
             apps/sim/test-results/*.json
@@ -309,16 +294,14 @@ jobs:
         with:
           provider: ${{ vars.CI_PROVIDER }}
 
-      - name: Cache Playwright browsers and system packages
+      - name: Cache Playwright browsers
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/.cache/playwright-apt
-          key: playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-${{ matrix.batch }}
+          path: ~/.cache/ms-playwright
+          key: playwright-browsers-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-${{ matrix.batch }}
           restore-keys: |
+            playwright-browsers-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-
             playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-
-            playwright-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Prepare database, Playwright browsers, and native addons while build (e2e) runs
         env:
@@ -346,8 +329,7 @@ jobs:
 
           (
             cd apps/sim
-            PLAYWRIGHT_APT_CACHE="$HOME/.cache/playwright-apt" \
-              bash ../../.github/scripts/install-playwright.sh ${{ matrix.browsers }}
+            bash ../../.github/scripts/install-playwright.sh ${{ matrix.browsers }}
           ) &
           p_pw=$!
 
@@ -372,6 +354,7 @@ jobs:
         timeout-minutes: 25
         env:
           GH_TOKEN: ${{ github.token }}
+          E2E_BUILD_POLL_SECONDS: '3'
         run: bash .github/scripts/wait-for-e2e-build.sh
 
       - &download-e2e-build
@@ -431,7 +414,6 @@ jobs:
                   RUNNER_TEMP="$sub_temp" \
                   DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_${idx}" \
                   REDIS_URL="redis://127.0.0.1:${port}" \
-                  PLAYWRIGHT_APT_CACHE="$HOME/.cache/playwright-apt" \
                   "${extra_env[@]}" \
                   bash ../../.github/scripts/http-e2e.sh "$actual_group"
               ) > "$log_dir/$entry.log" 2>&1 &
@@ -511,16 +493,14 @@ jobs:
         with:
           provider: ${{ vars.CI_PROVIDER }}
 
-      - name: Cache Playwright browsers and system packages
+      - name: Cache Playwright browsers
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/.cache/playwright-apt
-          key: playwright-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-${{ matrix.browser }}
+          path: ~/.cache/ms-playwright
+          key: playwright-mobile-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-${{ matrix.browser }}
           restore-keys: |
+            playwright-mobile-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-
             playwright-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-
-            playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-
 
       - name: Provision database and Playwright browser while build (e2e) runs
         run: |
@@ -535,8 +515,7 @@ jobs:
           p1=$!
           (
             cd apps/sim
-            PLAYWRIGHT_APT_CACHE="$HOME/.cache/playwright-apt" \
-              bash ../../.github/scripts/install-playwright.sh --only-shell "${{ matrix.browser }}"
+            bash ../../.github/scripts/install-playwright.sh --only-shell "${{ matrix.browser }}"
           ) &
           p2=$!
           wait "$p1" "$p2"
@@ -545,6 +524,7 @@ jobs:
         timeout-minutes: 25
         env:
           GH_TOKEN: ${{ github.token }}
+          E2E_BUILD_POLL_SECONDS: '3'
         run: bash .github/scripts/wait-for-e2e-build.sh
 
       - *download-e2e-build
@@ -556,10 +536,9 @@ jobs:
         env:
           MOBILE_E2E_BROWSER: ${{ matrix.browser }}
           MOBILE_E2E_SHARD: ${{ matrix.shard }}
-          PLAYWRIGHT_APT_CACHE: ${{ runner.temp }}/pw-apt-unused
         run: |
           unset PLAYWRIGHT_WEBKIT_WS_ENDPOINT
-          PLAYWRIGHT_APT_CACHE="$HOME/.cache/playwright-apt" bash ../../.github/scripts/http-e2e.sh "${{ matrix.group }}"
+          bash ../../.github/scripts/http-e2e.sh "${{ matrix.group }}"
 
       - name: Upload end-to-end reports and server logs
         if: failure()
@@ -668,6 +647,7 @@ jobs:
         timeout-minutes: 25
         env:
           GH_TOKEN: ${{ github.token }}
+          E2E_BUILD_POLL_SECONDS: '3'
         run: bash .github/scripts/wait-for-e2e-build.sh
 
       - *download-e2e-build

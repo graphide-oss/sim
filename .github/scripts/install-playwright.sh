@@ -49,6 +49,7 @@ if ! deps_present; then
     # Only a failed dpkg run leaves packages half-configured; apt must finish or remove them
     # before install-deps can install anything.
     if [ "$dpkg_failed" = true ]; then
+      sudo apt-get update -qq > /dev/null 2>&1 || true
       sudo DEBIAN_FRONTEND=noninteractive apt-get -f install -y > /dev/null
     fi
     bunx --no-install playwright install-deps "${browsers[@]}"
