@@ -64,11 +64,11 @@ jobs:
           retention-days: 7
 
   # Consolidated real-infrastructure integration tests: runs both schema provisioning paths
-  # (push and migrate) on Graphide CI runners with tmpfs Postgres (fsync=off, full_page_writes=off,
-  # synchronous_commit=on) and 16 isolated DB/Redis shards running in parallel inside each VM,
-  # preserving 100% file-level isolation (fileParallelism=false per shard) and identical test scope.
+  # (push and migrate) across 2 halves (4 jobs total, down from 18) on Graphide CI runners with
+  # tmpfs Postgres (fsync=off, full_page_writes=off, synchronous_commit=on), 8 isolated DBs per VM,
+  # and a dedicated Redis container per shard (preventing Redis pub/sub crosstalk across DBs).
   integration:
-    name: integration (${{ matrix.provision }})
+    name: integration (${{ matrix.provision }}, ${{ matrix.half }}/2)
     needs: changes
     if: needs.changes.outputs.integration == 'true'
     runs-on: &runner-32 ${{ vars.CI_PROVIDER == 'github' && 'ubuntu-24.04' || 'graphide-linux-x64-32' }}
@@ -77,10 +77,11 @@ jobs:
       fail-fast: false
       matrix:
         provision: [push, migrate]
+        half: [1, 2]
     env:
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sim_test
       TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sim_test
-      TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      TEST_REDIS_URL: redis://127.0.0.1:6381/15
       BETTER_AUTH_SECRET: oauth-postgres-ci-secret-at-least-32-characters
       NEXT_PUBLIC_APP_URL: https://test.sim.ai
       ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
@@ -89,7 +90,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
-      - name: Start tmpfs Postgres and Redis containers
+      - name: Start tmpfs Postgres and per-shard isolated Redis containers
         run: |
           set -euo pipefail
           (docker run -d --name sim-pg17 -p 5432:5432 \
@@ -100,11 +101,8 @@ jobs:
             -c max_connections=400 -c shared_buffers=2GB -c checkpoint_timeout=1h \
             -c log_lock_waits=on -c deadlock_timeout=1000 -c log_min_duration_statement=20000) &
           p1=$!
-          (docker run -d --name sim-redis -p 6379:6379 \
-            redis:8.2-alpine redis-server --databases 32 --save "" --appendonly no) &
-          p2=$!
           p3=""
-          if [ "${{ matrix.provision }}" = "push" ]; then
+          if [ "${{ matrix.provision }}" = "push" ] && [ "${{ matrix.half }}" = "1" ]; then
             (docker run -d --name sim-pg16 -p 5433:5432 \
               --tmpfs /var/lib/postgresql/data:rw,size=2g \
               -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sim_test \
@@ -112,7 +110,12 @@ jobs:
               -c fsync=off -c full_page_writes=off -c synchronous_commit=on) &
             p3=$!
           fi
-          wait "$p1" "$p2" ${p3:+"$p3"}
+          docker pull -q redis:8.2-alpine
+          for port in $(seq 6381 6391); do
+            docker run -d --name "sim-redis-${port}" -p "${port}:6379" \
+              redis:8.2-alpine redis-server --save "" --appendonly no >/dev/null
+          done
+          wait "$p1" ${p3:+"$p3"}
 
       - name: Setup workspace
         uses: ./.github/actions/setup
@@ -127,11 +130,7 @@ jobs:
             docker exec sim-pg17 pg_isready -U postgres -d sim_test >/dev/null 2>&1 && break
             sleep 0.5
           done
-          for i in $(seq 1 60); do
-            docker exec sim-redis redis-cli ping >/dev/null 2>&1 && break
-            sleep 0.5
-          done
-          if [ "${{ matrix.provision }}" = "push" ]; then
+          if [ "${{ matrix.provision }}" = "push" ] && [ "${{ matrix.half }}" = "1" ]; then
             for i in $(seq 1 60); do
               docker exec sim-pg16 pg_isready -U postgres -d sim_test >/dev/null 2>&1 && break
               sleep 0.5
@@ -140,17 +139,22 @@ jobs:
           docker exec sim-pg17 psql -U postgres -d sim_test -v ON_ERROR_STOP=1 -c \
             'CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS btree_gin; CREATE EXTENSION IF NOT EXISTS pg_trgm;'
           bun run db:${{ matrix.provision }}
-          if [ "${{ matrix.provision }}" = "migrate" ]; then
+          if [ "${{ matrix.provision }}" = "migrate" ] && [ "${{ matrix.half }}" = "1" ]; then
             bun run db:migrate
           fi
           docker exec sim-pg17 psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c \
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'sim_test' AND pid <> pg_backend_pid();" >/dev/null
-          for suffix in db rt $(seq 1 16); do
+          if [ "${{ matrix.half }}" = "1" ]; then
+            dbs="db 1 2 3 4 5 6 7 8"
+          else
+            dbs="rt 9 10 11 12 13 14 15 16"
+          fi
+          for suffix in $dbs; do
             docker exec sim-pg17 psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c \
               "CREATE DATABASE sim_test_${suffix} TEMPLATE sim_test;" >/dev/null
           done
 
-      - name: Run all integration suites in parallel across isolated databases
+      - name: Run integration suites in parallel across isolated DB and Redis instances
         run: |
           set -euo pipefail
           log_dir="$RUNNER_TEMP/integration-logs"
@@ -166,35 +170,45 @@ jobs:
             pids["$name"]=$!
           }
 
-          launch "packages-db" env \
-            DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_db" \
-            TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_db" \
-            TEST_REDIS_URL="redis://127.0.0.1:6379/17" \
-            bun run --cwd packages/db test --mode integration
+          if [ "${{ matrix.half }}" = "1" ]; then
+            launch "packages-db" env \
+              DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_db" \
+              TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_db" \
+              TEST_REDIS_URL="redis://127.0.0.1:6389/15" \
+              bun run --cwd packages/db test --mode integration
 
-          launch "apps-realtime" env \
-            DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_rt" \
-            TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_rt" \
-            TEST_REDIS_URL="redis://127.0.0.1:6379/18" \
-            bun run --cwd apps/realtime test --mode integration
+            if [ "${{ matrix.provision }}" = "push" ]; then
+              launch "pg16-billing" env \
+                DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5433/sim_test" \
+                TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5433/sim_test" \
+                TEST_REDIS_URL="redis://127.0.0.1:6390/15" \
+                bun run --cwd apps/sim test --mode integration lib/billing/core/usage-log.integration.ts \
+                --outputFile.json=test-results/integration-pg16.json
+            fi
 
-          if [ "${{ matrix.provision }}" = "push" ]; then
-            launch "pg16-billing" env \
-              DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5433/sim_test" \
-              TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5433/sim_test" \
-              TEST_REDIS_URL="redis://127.0.0.1:6379/19" \
-              bun run --cwd apps/sim test --mode integration lib/billing/core/usage-log.integration.ts \
-              --outputFile.json=test-results/integration-pg16.json
+            start_shard=1
+            end_shard=8
+          else
+            launch "apps-realtime" env \
+              DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_rt" \
+              TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_rt" \
+              TEST_REDIS_URL="redis://127.0.0.1:6389/15" \
+              bun run --cwd apps/realtime test --mode integration
+
+            start_shard=9
+            end_shard=16
           fi
 
-          for shard in $(seq 1 16); do
+          port=6381
+          for shard in $(seq "$start_shard" "$end_shard"); do
             launch "sim-shard-${shard}" env \
               TZ=America/Los_Angeles \
               DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_${shard}" \
               TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/sim_test_${shard}" \
-              TEST_REDIS_URL="redis://127.0.0.1:6379/${shard}" \
+              TEST_REDIS_URL="redis://127.0.0.1:${port}/15" \
               INTEGRATION_REPORT_PATH="test-results/integration-${shard}.json" \
               bun run --cwd apps/sim test --mode integration --shard="${shard}/16"
+            port=$((port + 1))
           done
 
           failed=0
@@ -216,7 +230,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: integration-reports-${{ matrix.provision }}
+          name: integration-reports-${{ matrix.provision }}-${{ matrix.half }}
           path: |
             packages/db/test-results/*.json
             apps/sim/test-results/*.json
